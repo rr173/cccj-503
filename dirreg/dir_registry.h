@@ -43,6 +43,7 @@
 namespace leveldb {
 class DB;
 class Snapshot;
+class WriteBatch;
 }  // namespace leveldb
 
 namespace dirreg {
@@ -69,6 +70,47 @@ struct Change {
     c.op = kDelete;
     return c;
   }
+};
+
+// 一次已生效业务提交对 U 业务命名空间的“最终”变更（同键在一个事务内
+// 多次出现时已按最后一条去重）。同步层据此生成增量提交记录。
+struct JournalChange {
+  std::string key;
+  Change::Op op = Change::kPut;
+  std::string value;  // 仅 op == kPut 时有效
+};
+
+// 一次业务提交的同步日志描述。
+struct JournalCommit {
+  enum Kind {
+    kNormal = 0,    // 普通 Put / Erase（每次调用一个提交）
+    kImport = 1,    // ImportBatch：source_id 为批次 ID
+    kRollback = 2   // RollbackBatch 首次生效：source_id 为批次 ID；
+                    // 即使没有恢复任何键，changes 也可能为空
+  };
+
+  Kind kind = kNormal;
+  std::string source_id;  // kImport/kRollback 时为业务批次 ID，否则为空
+  std::vector<JournalChange> changes;
+};
+
+// 提交日志钩子：由 dirreg_sync 同步层实现并通过
+// Registry::SetCommitJournal 安装。
+//
+// Registry 在持有写串行锁 write_mu_、业务 WriteBatch 即将提交之前调用
+// AttachCommit；实现方必须把同步提交记录（以及提交位置高水位）追加进
+// *batch 本身，从而与业务数据变更处于同一个 LevelDB WriteBatch 中——
+// 要么整批原子生效，要么在 WAL 尾部残缺时被整体丢弃，绝不出现
+// “业务已生效而同步记录缺失/错位”。
+class CommitJournal {
+ public:
+  virtual ~CommitJournal() = default;
+
+  // 为本次提交分配稳定且单调连续的提交位置 *commit_seq（从 1 起），
+  // 并把同步记录键值写入 batch。调用期间 Registry 的写串行锁被持有。
+  virtual leveldb::Status AttachCommit(leveldb::WriteBatch* batch,
+                                       const JournalCommit& commit,
+                                       uint64_t* commit_seq) = 0;
 };
 
 // 撤回结果。restored 与 preserved 的顺序与批次中键首次出现的顺序一致。
@@ -192,8 +234,22 @@ class Registry {
   // 底层 LevelDB 句柄（供高级用途/测试直接观察）。
   leveldb::DB* raw_db() const { return db_.get(); }
 
+  // 安装同步提交日志钩子（dirreg_sync 层使用）。安装后，每一次
+  // Put/Erase/ImportBatch/首次 Rollback 的业务 WriteBatch 都会在同一批内
+  // 追加同步提交记录；重复撤回快路径与失败操作不触发钩子。
+  void SetCommitJournal(std::shared_ptr<CommitJournal> journal);
+
+  // 写串行锁。同步层在“订阅创建边界”捕获提交位置与一致性快照时持有它，
+  // 使边界点与业务提交序列严格对齐（见 dirreg_sync.h 设计说明）。
+  std::mutex& write_mutex() { return write_mu_; }
+
  private:
   Registry(std::unique_ptr<leveldb::DB> db, std::string path, Options options);
+
+  // 若安装了提交日志钩子，把本次提交的同步记录追加进 batch；
+  // 未安装时为空操作（旧用法/既有测试行为完全不变）。
+  leveldb::Status AttachJournal(leveldb::WriteBatch* batch,
+                                const JournalCommit& commit);
 
   // 内部键命名空间（首字节区分，与业务键空间隔离，任意业务键都不会冲突）：
   //   'U' + user_key   -> 业务值
@@ -212,6 +268,10 @@ class Registry {
 
   // 串行化所有复合写事务（普通写/导入/撤回），保证“判定-提交”原子。
   mutable std::mutex write_mu_;
+
+  // 可选的同步提交日志钩子（dirreg_sync 安装）；为空时写路径行为与
+  // 早期版本完全一致。
+  std::shared_ptr<CommitJournal> commit_journal_;
 };
 
 }  // namespace dirreg

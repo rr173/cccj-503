@@ -413,6 +413,11 @@ leveldb::Status Registry::Put(const std::string& key,
   leveldb::WriteBatch batch;
   batch.Put(UserKey(key), value);
   batch.Put(OwnerKey(key), NormalOwnerValue());
+  JournalCommit commit;
+  commit.kind = JournalCommit::kNormal;
+  commit.changes.push_back(JournalChange{key, Change::kPut, value});
+  leveldb::Status js = AttachJournal(&batch, commit);
+  if (!js.ok()) return js;
   return db_->Write(MakeWriteOptions(), &batch);
 }
 
@@ -423,6 +428,11 @@ leveldb::Status Registry::Erase(const std::string& key) {
   // 删除本身也是一次已确认写入：把归属转移给普通写入，
   // 这样目标批次之后的撤回会正确保留“已被删除”的后来状态。
   batch.Put(OwnerKey(key), NormalOwnerValue());
+  JournalCommit commit;
+  commit.kind = JournalCommit::kNormal;
+  commit.changes.push_back(JournalChange{key, Change::kDelete, std::string()});
+  leveldb::Status js = AttachJournal(&batch, commit);
+  if (!js.ok()) return js;
   return db_->Write(MakeWriteOptions(), &batch);
 }
 
@@ -506,15 +516,27 @@ leveldb::Status Registry::ImportBatch(const std::string& batch_id,
   // 数据变更、归属标记、批次记录在同一个 WriteBatch 中原子提交：
   // 要么整批全部可见（含撤销信息），要么完全不可见。
   leveldb::WriteBatch write_batch;
+  JournalCommit journal_commit;
+  journal_commit.kind = JournalCommit::kImport;
+  journal_commit.source_id = batch_id;
+  journal_commit.changes.reserve(record.entries.size());
   for (const UndoEntry& e : record.entries) {
     if (e.final_op == Change::kPut) {
       write_batch.Put(UserKey(e.key), e.new_value);
+      journal_commit.changes.push_back(
+          JournalChange{e.key, Change::kPut, e.new_value});
     } else {
       write_batch.Delete(UserKey(e.key));
+      journal_commit.changes.push_back(
+          JournalChange{e.key, Change::kDelete, std::string()});
     }
     write_batch.Put(OwnerKey(e.key), batch_owner);
   }
   write_batch.Put(BatchKey(batch_id), encoded);
+
+  // 同步提交记录追加进同一批：导入涉及的全部键变更只产生一条同步记录。
+  leveldb::Status js = AttachJournal(&write_batch, journal_commit);
+  if (!js.ok()) return js;
 
   return db_->Write(MakeWriteOptions(), &write_batch);
 }
@@ -579,6 +601,12 @@ leveldb::Status Registry::RollbackBatch(const std::string& batch_id,
   const std::string my_owner = BatchOwnerValue(batch_id);
 
   leveldb::WriteBatch rollback_batch;
+  // 本次首次撤回对 U 命名空间的真实变更（仅 restored 键；preserved 键
+  // 不触碰）。即使一个键都没有恢复，changes 也保持为空——仍会产生一条
+  // 空的增量提交记录。
+  JournalCommit rollback_commit;
+  rollback_commit.kind = JournalCommit::kRollback;
+  rollback_commit.source_id = batch_id;
 
   for (const UndoEntry& e : record.entries) {
     std::string owner;
@@ -600,8 +628,12 @@ leveldb::Status Registry::RollbackBatch(const std::string& batch_id,
       // 当前值最后一次写入者正是目标批次 -> 恢复批次前状态。
       if (e.prev_exists) {
         rollback_batch.Put(UserKey(e.key), e.prev_value);
+        rollback_commit.changes.push_back(
+            JournalChange{e.key, Change::kPut, e.prev_value});
       } else {
         rollback_batch.Delete(UserKey(e.key));
+        rollback_commit.changes.push_back(
+            JournalChange{e.key, Change::kDelete, std::string()});
       }
       // 归属 lineage 回退到批次导入前的归属（普通写入或更早批次），
       // 使嵌套批次的依次撤回仍符合归属语义；无此前归属则删除归属键。
@@ -623,6 +655,10 @@ leveldb::Status Registry::RollbackBatch(const std::string& batch_id,
   record.rollback.restored = outcome.restored;
   record.rollback.preserved = outcome.preserved;
   rollback_batch.Put(BatchKey(batch_id), EncodeBatchRecord(record));
+
+  // 首次撤回的全部业务变更（含空变更）作为同一条同步记录追加进同一批。
+  leveldb::Status js = AttachJournal(&rollback_batch, rollback_commit);
+  if (!js.ok()) return js;
 
   s = db_->Write(MakeWriteOptions(), &rollback_batch);
   if (!s.ok()) return s;
@@ -652,5 +688,18 @@ leveldb::Status Registry::NewSnapshot(
 }
 
 void Registry::CompactAll() { db_->CompactRange(nullptr, nullptr); }
+
+void Registry::SetCommitJournal(std::shared_ptr<CommitJournal> journal) {
+  commit_journal_ = std::move(journal);
+}
+
+leveldb::Status Registry::AttachJournal(leveldb::WriteBatch* batch,
+                                       const JournalCommit& commit) {
+  if (!commit_journal_) {
+    return leveldb::Status::OK();  // 未启用同步：保持原有写路径。
+  }
+  uint64_t seq = 0;
+  return commit_journal_->AttachCommit(batch, commit, &seq);
+}
 
 }  // namespace dirreg
