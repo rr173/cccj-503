@@ -203,6 +203,10 @@ struct UniqueLookupOutcome {
   leveldb::Status status;
 };
 
+// ---- 区间对账的条件提交（optimistic concurrency / compare-and-swap） ----
+// 具体类型 ReconcileRange / ReconciliationTicket 在 ReadSnapshot 之后定义。
+class ReadSnapshot;
+
 // 一致性读快照。由 Registry::NewSnapshot 创建；析构时释放。
 // 可传给 Registry::Get / Exists / ListKeys，使读取固定在快照时刻。
 class ReadSnapshot {
@@ -222,6 +226,31 @@ class ReadSnapshot {
   leveldb::DB* db_;
   const leveldb::Snapshot* snapshot_;
 };
+
+// ---- 区间对账的条件提交（optimistic concurrency / compare-and-swap） ----
+
+// 对账区间（按业务键字节序比较的半开区间 [begin, end)）。
+// begin/end 为业务键（不含内部命名空间前缀），可以包含任意字节。
+struct ReconcileRange {
+  std::string begin;  // 包含
+  std::string end;    // 不包含
+};
+
+// BeginReconciliation 的结构化结果：一个一致性读快照 + 与该时点对应的
+// 不透明对账凭据（token）。token 可由调用方持久化并跨进程重开使用。
+struct ReconciliationTicket {
+  ReconcileRange range;
+  std::uint64_t base_revision = 0;  // 凭据时点的全局修订版本（诊断/测试用）
+  std::unique_ptr<ReadSnapshot> snapshot;  // 与凭据同一时点的一致性快照
+  std::string token;  // 不透明、可持久化的对账凭据（含校验和）
+};
+
+// 判断一个状态是否为“对账冲突”：取得凭据后区间内已有其他成功提交。
+// 冲突状态为 InvalidArgument，消息以固定前缀开头。
+bool IsReconciliationConflict(const leveldb::Status& status);
+
+// 冲突状态消息的固定前缀（同时供测试与 CLI 使用）。
+extern const char* const kReconcileConflictPrefix;
 
 class Registry {
  public:
@@ -369,6 +398,33 @@ class Registry {
   // 创建当前时刻的一致性快照。
   leveldb::Status NewSnapshot(std::unique_ptr<ReadSnapshot>* snapshot) const;
 
+  // ---- 区间对账的条件提交 ----
+  //
+  // BeginReconciliation：在写串行锁内取得“当前全局修订版本 + 一致性
+  // LevelDB 快照 + 不透明凭据”。凭据与快照对应同一时点：之后调用方可
+  // 用该快照做正查（Get/Exists/ListKeys）与反查（ReverseLookup）。
+  // range 必须是非空半开区间（begin < end，按字节序）。
+  // 该调用不产生持久写入；凭据只有在被成功提交消费时才落盘。
+  leveldb::Status BeginReconciliation(
+      const ReconcileRange& range, ReconciliationTicket* ticket) const;
+
+  // CommitReconciliation：凭 token 原子提交一批区间内变更（新增/覆盖/
+  // 删除），并在同一 WriteBatch 中维护归属、唯一反查索引、订阅日志与
+  // 修订版本。
+  //   * 取得凭据后只要有成功提交触及区间中的任意键（即使值又变回原字节、
+  //     同字节重写，或经历“新增后删除”），返回对账冲突（可用
+  //     IsReconciliationConflict 判别），整批不生效；
+  //   * 区间外提交与只改内部状态的操作不使凭据失效；
+  //   * 唯一索引已生效时，变更仍须通过整笔终态唯一性业务规则，冲突时
+  //     返回普通的唯一索引冲突状态且凭据未被消费，可用同一凭据修正后重试；
+  //   * 同一凭据重送“同一批更正”（规范化后逐字节相同）返回首次的成功
+  //     结果且下游只有一笔；同一凭据提交另一批更正返回 InvalidArgument；
+  //   * 崩溃/重开后凭原 token 可直接提交或得到对账冲突；WAL 尾部残缺的
+  //     更正视为从未发生，凭据仍可正常使用。
+  leveldb::Status CommitReconciliation(const std::string& token,
+                                       const std::vector<Change>& changes,
+                                       UniqueConflict* conflict = nullptr);
+
   // 对整个键范围执行一次同步 compaction（维护/测试用；撤回不依赖它）。
   void CompactAll();
 
@@ -401,6 +457,8 @@ class Registry {
   static std::string UserKey(const std::string& key);
   static std::string OwnerKey(const std::string& key);
   static std::string BatchKey(const std::string& batch_id);
+  // 普通业务写入的归属标记值（对账提交与 Put/Erase 共用同一格式）。
+  static std::string NormalOwnerValue();
 
   leveldb::ReadOptions MakeReadOptions(const ReadSnapshot* snapshot) const;
   leveldb::WriteOptions MakeWriteOptions() const;
@@ -418,6 +476,35 @@ class Registry {
   leveldb::Status ApplyUniqueIndex(
       leveldb::WriteBatch* batch,
       const std::vector<IndexMutation>& mutations,
+      UniqueConflict* conflict);
+
+  // ---- 区间对账的修订版本机制（实现见 dirreg_reconcile.cc） ----
+  //
+  // 每个业务键在 V 命名空间持有一个单调修订版本（u64 小端）；G 命名空间
+  // 的单键保存全局修订高水位。任何成功的业务写事务（Put/Erase/Import/
+  // Rollback/对账提交）都会把受影响键的版本推进到一个新分配的全局版本，
+  // 因此“同字节重写”“改回原值”“新增后删除”都会留下可判定的修订痕迹，
+  // 且该痕迹与业务数据同批原子落盘、随 compaction 永久保留（删除业务键
+  // 不会删除其 V 标记）。
+
+  // 读取全局修订高水位（无记录时 *out=0）。必须持有 write_mu_ 调用。
+  // 读盘失败或记录损坏返回非 OK，调用方必须中止而不是按 0 继续。
+  leveldb::Status ReadGlobalRevision(std::uint64_t* out) const;
+
+  // 为一次业务事务把 affected_user_keys 的修订版本推进到新分配的全局
+  // 版本，并把 V/G 写入追加进 *batch。必须持有 write_mu_ 调用。
+  // affected_user_keys 已由调用方按业务键去重；assigned_revision 非空时
+  // 回传本次事务分配到的修订版本。
+  leveldb::Status BumpRevisions(
+      leveldb::WriteBatch* batch,
+      const std::vector<std::string>& affected_user_keys,
+      std::uint64_t* assigned_revision = nullptr);
+
+  // 区间对账状态机的两个步骤（均在 CommitReconciliation 持锁后调用）。
+  leveldb::Status BeginReconciliationLocked(
+      const ReconcileRange& range, ReconciliationTicket* ticket) const;
+  leveldb::Status CommitReconciliationLocked(
+      const std::string& token, const std::vector<Change>& changes,
       UniqueConflict* conflict);
 
   // 建立作业的实际状态机（同步执行；BuildUniqueIndex 与后台线程共用）。

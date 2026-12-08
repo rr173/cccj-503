@@ -41,8 +41,6 @@ constexpr char kOwnerBatchTag = '\x01';
 // 兜底撤回标记（仅当批次导入时该键没有任何归属记录时使用）。
 constexpr char kOwnerRollbackTag = '\x02';
 
-std::string NormalOwnerValue() { return std::string(1, kOwnerNormalTag); }
-
 std::string BatchOwnerValue(const std::string& batch_id) {
   std::string v;
   v.reserve(batch_id.size() + 1);
@@ -357,6 +355,10 @@ std::string Registry::BatchKey(const std::string& batch_id) {
   return out;
 }
 
+std::string Registry::NormalOwnerValue() {
+  return std::string(1, kOwnerNormalTag);
+}
+
 leveldb::ReadOptions Registry::MakeReadOptions(
     const ReadSnapshot* snapshot) const {
   leveldb::ReadOptions ro;
@@ -441,6 +443,9 @@ leveldb::Status Registry::Put(const std::string& key,
   commit.changes.push_back(JournalChange{key, Change::kPut, value});
   leveldb::Status js = AttachJournal(&batch, commit);
   if (!js.ok()) return js;
+  // 修订版本与业务数据同批原子推进：同字节重写也会留下修订痕迹。
+  js = BumpRevisions(&batch, std::vector<std::string>{key});
+  if (!js.ok()) return js;
   leveldb::Status ws = db_->Write(MakeWriteOptions(), &batch);
   if (!ws.ok()) return ws;
   MaybeCrashAfterPutCommit(key);
@@ -466,6 +471,8 @@ leveldb::Status Registry::Erase(const std::string& key,
   commit.kind = JournalCommit::kNormal;
   commit.changes.push_back(JournalChange{key, Change::kDelete, std::string()});
   leveldb::Status js = AttachJournal(&batch, commit);
+  if (!js.ok()) return js;
+  js = BumpRevisions(&batch, std::vector<std::string>{key});
   if (!js.ok()) return js;
   return db_->Write(MakeWriteOptions(), &batch);
 }
@@ -588,6 +595,14 @@ leveldb::Status Registry::ImportBatch(const std::string& batch_id,
 
   // 同步提交记录追加进同一批：导入涉及的全部键变更只产生一条同步记录。
   leveldb::Status js = AttachJournal(&write_batch, journal_commit);
+  if (!js.ok()) return js;
+
+  // 修订推进：导入触及的每个键（含删除）都获得新修订，使区间对账凭据
+  // 能识别“本批导入改过这些键”，即使终值与旧值字节相同。
+  std::vector<std::string> affected;
+  affected.reserve(record.entries.size());
+  for (const UndoEntry& e : record.entries) affected.push_back(e.key);
+  js = BumpRevisions(&write_batch, affected);
   if (!js.ok()) return js;
 
   return db_->Write(MakeWriteOptions(), &write_batch);
@@ -727,6 +742,18 @@ leveldb::Status Registry::RollbackBatch(const std::string& batch_id,
 
   // 首次撤回的全部业务变更（含空变更）作为同一条同步记录追加进同一批。
   leveldb::Status js = AttachJournal(&rollback_batch, rollback_commit);
+  if (!js.ok()) return js;
+
+  // 修订推进：只对本事务真正写入了 U 数据的 restored 键推进修订——
+  // “触及区间中的键”严格对应一次实际业务写入。preserved 键的数据与归属
+  // 都未被写（仅批次记录这一内部状态变化），与“仅修改内部状态不使凭据
+  // 失效”的原则一致，故不推进其修订，避免对终值未变的键产生误冲突。
+  // restored 键即使恢复到与撤回前相同的字节，也是一次真实写入，仍会留下
+  // 修订痕迹（与同字节重写的处理一致）。
+  std::vector<std::string> affected;
+  affected.reserve(outcome.restored.size());
+  for (const std::string& k : outcome.restored) affected.push_back(k);
+  js = BumpRevisions(&rollback_batch, affected);
   if (!js.ok()) return js;
 
   s = db_->Write(MakeWriteOptions(), &rollback_batch);

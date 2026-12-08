@@ -28,6 +28,14 @@
 //   dirreg_cli <db-path> index-lookup    <value>
 //   dirreg_cli <db-path> index-lookupb64 <value-base64>
 //       成功输出 LOOKUP_OK key_b64=...；值不存在输出 LOOKUP_MISSING（rc=0）。
+//
+// 区间对账条件提交（凭据 token 以 base64 承载，二进制安全、可跨进程保存）：
+//   dirreg_cli <db-path> reconcile-begin <token-file> <begin-key> <end-key>
+//       取得区间 [begin,end) 的凭据并把 token（base64 单行）写入 token-file，
+//       输出 RECONCILE_BEGIN base=<revision> token_b64=...
+//   dirreg_cli <db-path> reconcile-commit <token-file> <spec-file>
+//       spec 每行 "PUT\t<key>\t<value>" 或 "DEL\t<key>"，且键必须落在区间内。
+//       成功输出 RECONCILE_COMMIT_OK；区间被改过输出 RECONCILE_CONFLICT(rc=3)。
 
 #include <cstdio>
 #include <cstdint>
@@ -40,6 +48,9 @@
 #include "dir_registry.h"
 
 using dirreg::Change;
+using dirreg::IsReconciliationConflict;
+using dirreg::ReconcileRange;
+using dirreg::ReconciliationTicket;
 using dirreg::Registry;
 using dirreg::RollbackResult;
 
@@ -235,12 +246,73 @@ bool LoadSpec(const std::string& path, std::vector<Change>* changes) {
   return true;
 }
 
+// ---- 区间对账条件提交 ----
+
+bool WriteTokenFile(const std::string& path, const std::string& token) {
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  if (!out) return false;
+  out << B64Encode(token) << "\n";
+  return static_cast<bool>(out);
+}
+
+bool ReadTokenFile(const std::string& path, std::string* token) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return false;
+  std::string line;
+  if (!std::getline(in, line)) return false;
+  if (!line.empty() && line.back() == '\r') line.pop_back();
+  return B64Decode(line, token);
+}
+
+int CmdReconcileBegin(Registry& reg, const std::string& token_file,
+                      const std::string& begin, const std::string& end) {
+  ReconciliationTicket ticket;
+  leveldb::Status s = reg.BeginReconciliation(ReconcileRange{begin, end},
+                                              &ticket);
+  if (!s.ok()) return Fail(s);
+  if (!WriteTokenFile(token_file, ticket.token)) {
+    std::fprintf(stderr, "ERROR: cannot write token file: %s\n",
+                 token_file.c_str());
+    return 1;
+  }
+  std::printf("RECONCILE_BEGIN base=%llu token_b64=%s\n",
+              static_cast<unsigned long long>(ticket.base_revision),
+              B64Encode(ticket.token).c_str());
+  std::fflush(stdout);
+  return 0;
+}
+
+int CmdReconcileCommit(Registry& reg, const std::string& token_file,
+                       const std::string& spec_file) {
+  std::string token;
+  if (!ReadTokenFile(token_file, &token)) {
+    std::fprintf(stderr, "ERROR: cannot read/decode token file: %s\n",
+                 token_file.c_str());
+    return 2;
+  }
+  std::vector<Change> changes;
+  if (!LoadSpec(spec_file, &changes)) return 2;
+  leveldb::Status s = reg.CommitReconciliation(token, changes);
+  if (s.ok()) {
+    std::printf("RECONCILE_COMMIT_OK changes=%zu\n", changes.size());
+    std::fflush(stdout);
+    return 0;
+  }
+  if (IsReconciliationConflict(s)) {
+    std::printf("RECONCILE_CONFLICT\n");
+    std::fflush(stdout);
+    return 3;
+  }
+  return Fail(s);
+}
+
 void Usage() {
   std::fprintf(stderr,
                "usage: dirreg_cli <db-path> "
                "{put|get|exists|delete|list|import|info|rollback|compact|"
                "index-enable|index-start|index-build|index-status|"
-               "index-lookup|index-lookupb64} ...\n");
+               "index-lookup|index-lookupb64|"
+               "reconcile-begin|reconcile-commit} ...\n");
 }
 
 }  // namespace
@@ -436,6 +508,26 @@ int main(int argc, char** argv) {
       return 2;
     }
     return PrintReverseLookup(*reg, value);
+  }
+
+  if (cmd == "reconcile-begin") {
+    if (argc != 6) {
+      std::fprintf(stderr,
+                   "usage: dirreg_cli <db> reconcile-begin <token-file> "
+                   "<begin-key> <end-key>\n");
+      return 2;
+    }
+    return CmdReconcileBegin(*reg, argv[3], argv[4], argv[5]);
+  }
+
+  if (cmd == "reconcile-commit") {
+    if (argc != 5) {
+      std::fprintf(stderr,
+                   "usage: dirreg_cli <db> reconcile-commit <token-file> "
+                   "<spec-file>\n");
+      return 2;
+    }
+    return CmdReconcileCommit(*reg, argv[3], argv[4]);
   }
 
   std::fprintf(stderr, "unknown command: %s\n", cmd.c_str());

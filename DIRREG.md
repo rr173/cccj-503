@@ -26,6 +26,18 @@
   （订阅创建、字节序全量分页、增量提交记录、停等 Ack 与幂等重放、
   结束订阅、按慢订阅水位的有界历史回收与 compaction 释放、
   参考复制器 `SyncReplicator`）；
+- **`dirreg/dirreg_reconcile.cc`：区间对账的条件提交（compare-and-swap）**
+  （按字节序半开区间取快照+不透明凭据、每键修订版本检测“同字节重写/改回
+  原值/新增后删除”等终态相同的提交、区间外与内部状态操作不失效、整批原子
+  条件提交、同凭据幂等重送且一次性、唯一反查业务规则复用、跨压实/WAL 轮换/
+  进程重开可判定、WAL 撕裂视为未发生）；
+- `dirreg/dirreg_reconcile_test.cc`：3,100+ 断言的对账集成测试
+  （基础流程/快照、三类终态相同冲突、区间边界与 NUL/0xFF、幂等与一次性、
+  唯一索引规则、重开+多轮压实、8 线程并发线性化、订阅整批一条增量、
+  WAL 撕裂、600 步随机模型对照）；
+- `dirreg/dirreg_reconcile_helper.cc` + `dirreg/tests/reconcile_recovery.py`：
+  跨进程/崩溃对账 E2E（147 checks；确定性提交后崩溃、SIGKILL 命中提交窗口、
+  WAL 尾部残缺、多凭据交错）；
 - `dirreg/dirreg_sync_test.cc`：81 万+ 断言同步测试
   （全量分页/NUL 字节序、增量语义、Ack 协议、独立订阅、回收水位、
   重开/WAL 撕裂、4 写线程+3 订阅线程并发、复制器重开收敛、
@@ -52,7 +64,12 @@ make -C /workspace/dirreg check              # 构建并运行全部 C++ 与崩�
   慢订阅暂停期间保留约 420 MiB 历史）；
 - `tests/crash_recovery.py`：**90 checks, 0 failures**；
 - `tests/sync_recovery.py`：**99 checks, 0 failures**
-  （含 8 轮随机 SIGKILL 驱动进程后副本逐键收敛）。
+  （含 8 轮随机 SIGKILL 驱动进程后副本逐键收敛）；
+- `dirreg_reconcile_test`：**3127 checks, 0 failures**
+  （区间对账条件提交；ASan/UBSan 干净）；
+- `tests/reconcile_recovery.py`：**147 checks, 0 failures**
+  （跨进程冲突/区间外、提交后崩溃应答丢失、WAL 撕裂、10 轮 SIGKILL
+  命中提交窗口后重送收敛、多凭据交错）。
 
 唯一索引的详细设计、需求→机制→验证对照表、C++/CLI API 与故障演练见
 `dirreg/README.md` 第三部分（第 17–23 节）。

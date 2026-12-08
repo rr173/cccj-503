@@ -835,3 +835,175 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 /tmp/uidx_test
   时可继续使用正查 `ListKeys`/快照迭代 `U`。
 
 
+# 第四部分：区间对账的条件提交（Reconciliation / Compare-And-Swap）
+
+面向“先读一个键区间、再据读到的登记值提交更正批次，且提交必须以‘这次
+核对仍然有效’为前提”的场景。代码位于 `dirreg_reconcile.cc`，公共类型与
+方法在 `dir_registry.h`，测试为 `dirreg_reconcile_test.cc` 与
+`tests/reconcile_recovery.py`，命令行入口为 `dirreg_cli` 的
+`reconcile-begin` / `reconcile-commit`，跨进程驱动为
+`dirreg_reconcile_helper`。
+
+## 24. 需求 → 机制 → 验证对照
+
+| 需求 | 机制 | 验证 |
+| --- | --- | --- |
+| 指定按字节序的非空半开区间，取一个正查/反查通用的读快照与对账凭据 | `BeginReconciliation` 在写锁内同时取得全局修订高水位、LevelDB 快照与自描述 token（含 CRC32C） | R1/R4，E2E-A |
+| 取凭据后任何成功提交触及区间任一键即整批冲突，即使改回原值、同字节重写、新增后删除 | 每键修订版本 `V`，每次业务事务把受影响键推进到新的全局版本；提交时锁内扫描区间内是否有 `V > base` | R2（三种终态相同场景）、随机模型 R12、E2E-A/E |
+| 区间外提交、仅内部状态操作不使凭据失效 | 扫描只覆盖区间 `[begin,end)` 内的 `V`；索引建立只写 I/R、不推进任何 `V` | R3、R4、E2E-A/E |
+| 对账校验与并发写入有可判断的先后 | 所有业务写（含对账提交）经同一把 `write_mu_` 串行；区间扫描与更正提交在同一持锁临界区，扫描点即线性化点 | R9（4 写线程+4 对账线程，结果只有成功/冲突两类） |
+| 成功后正查、反查、订阅看到同一整批；旧快照保持旧时点 | 数据/归属/反查 R/订阅记录/修订/凭据记录在**一个** WriteBatch；快照不可变 | R1/R7/R10 |
+| 同凭据重送同一更正返回原结果且下游只有一笔；同凭据不能提交另一批 | 首次成功在同批写 `W` 凭据消费记录（规范化内容）；重送按键集合比对，相同则无写入返回 OK，不同则 InvalidArgument | R5、E2E-A/B/D |
+| 更正仍须通过唯一反查业务规则，失败不消费凭据 | 提交路径复用 `ApplyUniqueIndex` 做整笔终态唯一性校验，冲突时整批丢弃、不写 `W` | R6 |
+| 崩溃/WAL 撕裂后区分“已生效”与“只写了一半” | `V/H/W` 与业务数据同批原子；残缺 WAL 被 LevelDB 整体丢弃，无 `W` 即视为更正未发生、凭据仍可用；有 `W` 即幂等重放 | R8/R11、E2E-B/C/D（10 轮全部 SIGKILL 在提交窗口内） |
+| 跨多轮压实、WAL 轮换、进程退出后凭据仍可判定 | `V/H/W` 是普通 KV，compaction 只做物理整理，修订标记独立于业务键，删除业务键也不删除其 `V` | R8（多轮 CompactAll + 重开） |
+
+## 25. 存储布局（新增三个命名空间，与 U/O/B/R/I/C/J/S/F/G 互不冲突）
+
+```
+'V' + <user_key>  -> u64le 该业务键最近一次成功业务提交的修订版本
+'H'               -> u64le 全局修订高水位（仅业务写事务单调推进）
+'W' + <token_id>  -> 凭据消费记录（区间、base 修订、提交修订、规范化更正内容）
+```
+
+要点：
+
+1. **为什么不能比较值字节**：同字节重写、改回原值、“不存在→新增→删除”
+   的终态与核对时点完全相同，但需求要求它们都使凭据失效。修订版本只记录
+   “发生过成功提交”这一事实，与终值无关，因此稳定可判定。
+2. **原子性**：`V`/`H` 的推进与对应业务数据、归属、反查索引、订阅记录在
+   同一个 WriteBatch。一次事务分配一个新全局修订，事务内全部受影响键一起
+   推进到该修订。确认即 fsync；WAL 尾部残缺时整批被丢弃，不可能出现
+   “数据已改而修订未推进”或反之。
+3. **删除保留痕迹**：`V` 与业务键 `U` 是独立命名空间。删除业务键不会删除
+   其修订标记，所以“新增后删除”仍留下一次大于 base 的修订；后台 compaction
+   不影响判定。
+4. **凭据是自描述的**：token 内含版本号、随机 token_id、base 修订、区间与
+   CRC32C 校验和，调用方可自行持久化，重开进程后无需任何额外登记即可解析。
+   未使用的 token 不占持久空间（只有成功提交才写 `W`）。
+5. **哪些操作推进 `V`**：`Put`/`Erase`、`ImportBatch`、对账更正对其实际
+   写入的每个业务键推进一次修订；`RollbackBatch` 只对真正恢复（实际写 `U`）
+   的 restored 键推进——preserved 键的数据与归属都未被写，仅批次记录这一
+   内部状态变化，因而不推进，与“仅修改内部状态不使凭据失效”一致。唯一
+   索引建立、重复撤回（幂等快路径）等只写内部命名空间的操作不推进任何 `V`。
+
+## 26. C++ API（`dir_registry.h`）
+
+```cpp
+using namespace dirreg;
+
+// 1) 取凭据：非空半开区间 [begin,end)，按业务键字节序。
+ReconciliationTicket ticket;
+Status s = reg->BeginReconciliation(ReconcileRange{"k0", "k9"}, &ticket);
+// ticket.snapshot 是与凭据同一时点的一致性快照，可用于既有正查与反查：
+std::string val;
+reg->Get("k1", &val, ticket.snapshot.get());           // 正查
+reg->ReverseLookup(some_value, &owner, ticket.snapshot.get()); // 反查
+
+// 2) 调用方在快照上读完、生成更正（新增/覆盖/删除，键必须落在区间内）。
+std::vector<Change> batch{
+    Change::Put("k1", "new"),
+    Change::Delete("k2"),
+};
+
+// 3) 条件提交：区间自凭据后未被触及才整批生效。
+s = reg->CommitReconciliation(ticket.token, batch);
+if (IsReconciliationConflict(s)) {
+    // 区间在核对后被别的成功提交改过：丢弃这批，重新取凭据再对账。
+} else if (!s.ok()) {
+    // 其他错误（含唯一索引冲突、越界键、损坏 token）；凭据未被消费，
+    // 修正后可用同一凭据重试。
+}
+
+// 4) 崩溃/重开后，用保存的同一个 token 重发同一批：
+//    - 首次已生效  -> 幂等返回 OK，下游只有一笔；
+//    - 首次只写了一半（WAL 残缺）-> 当作未发生，正常提交成功；
+//    - 区间期间被他人改过 -> 对账冲突。
+```
+
+状态判别约定：
+
+- 对账冲突是 `Status::InvalidArgument`，消息以
+  `kReconcileConflictPrefix`（"dirreg: reconciliation conflict: ..."）开头，
+  一律用 `IsReconciliationConflict(status)` 判别，不要字符串硬匹配；
+- 同一凭据提交另一批更正返回普通 `InvalidArgument`（消息含
+  "already consumed"），不是对账冲突；
+- 变更键越界、空区间、空批次、token 校验和错误均为 `InvalidArgument`，
+  且都发生在任何写入之前，凭据不会被消费。
+
+## 27. 线性化与并发模型
+
+- `BeginReconciliation` 与 `CommitReconciliation` 都获取 `Registry::write_mu_`。
+  取凭据在锁内读取当前全局修订并取 LevelDB 快照，因此快照时点与 base 修订
+  严格对齐。
+- 提交临界区依次执行：解析/校验 token → 查 `W` 幂等 → 校验变更键在区间内 →
+  扫描区间 `V` 判定冲突 → 复用唯一索引校验 → 推进修订 → 写 `W` → 追加订阅
+  记录 → 单次 `DB::Write(sync)`。扫描看到的最新 `V` 就是该提交相对其他写入
+  的线性化点：并发写要么整笔排在扫描之前（使凭据冲突），要么排在其后（其
+  修订更大，不影响本次判定）。
+- 读与快照不持写锁，对账期间其他调用方可照常读写该区间；写者之间由写锁
+  串行，不会有两个提交同时判定成功。
+- 对账更正对其他凭据的影响与普通业务提交完全相同：它推进所触及键的 `V`，
+  因而任何区间与这些键重叠、且 base 更早的凭据随后提交都会得到冲突。
+
+## 28. 崩溃恢复与 WAL 尾部的精确语义
+
+| 崩溃时机 | 持久状态 | 重开后重发同一 token 的结果 |
+| --- | --- | --- |
+| 更正 WriteBatch fsync 之后、应答之前 | 数据/`V`/`W` 全部已落盘 | 读到 `W`，幂等返回首次 OK，无第二笔 |
+| WAL 只写了一部分（进程被 SIGKILL） | LevelDB 恢复按校验和丢弃残缺尾记录，整批不存在，无 `W` | 视为更正未发生，凭据仍有效，正常提交 |
+| 他人一笔完整写入后其 WAL 尾又残缺 | 他人写入完整保留；残缺部分丢弃 | 区间被该完整写入触及 → 对账冲突，凭据不会被残缺记录误伤 |
+
+测试用的两个环境变量（默认不设置即零开销、生产无影响）：
+
+- `DIRREG_CRASH_AFTER_RECONCILE_COMMIT=1`：更正 fsync 后、应答前 `_exit(137)`，
+  确定性演练“应答丢失”；
+- `DIRREG_RECONCILE_COMMIT_DELAY_MS=<n>`：落盘前睡眠 n 毫秒，让跨进程
+  SIGKILL 能稳定落在提交窗口内。
+
+## 29. CLI 用法（`dirreg_cli`，token 以 base64 单行存盘，二进制安全）
+
+```bash
+# 取凭据，token 写入 token.txt（区间 [k0,k9)）
+dirreg_cli <db> reconcile-begin token.txt k0 k9
+#   RECONCILE_BEGIN base=<revision> token_b64=...
+
+# 准备更正规格（与 import 同一 TSV 格式，键必须在区间内）
+printf 'PUT\tk1\tnew\nDEL\tk2\n' > spec.tsv
+
+# 条件提交：成功 RECONCILE_COMMIT_OK(rc=0)；冲突 RECONCILE_CONFLICT(rc=3)
+dirreg_cli <db> reconcile-commit token.txt spec.tsv
+
+# 重发同一 spec：幂等 OK；换一批内容：rc=1 already consumed
+```
+
+跨进程/崩溃演练用 `dirreg_reconcile_helper`（参数约定 db 在前），由
+`tests/reconcile_recovery.py` 驱动，覆盖 A 基本流程/冲突/区间外/重开幂等、
+B 确定性崩溃、C WAL 撕裂、D 十轮 SIGKILL 命中提交窗口、E 多凭据交错。
+
+## 30. 构建与测试命令
+
+```bash
+make -C /workspace out-static/libleveldb.a     # 随仓 LevelDB
+make -C /workspace/dirreg reconcile-test       # C++ 集成测试（3000+ 断言）
+make -C /workspace/dirreg reconcile-crash-test # 跨进程/崩溃/WAL E2E（147 项）
+make -C /workspace/dirreg check                # 全部 C++ 与 Python 验证
+```
+
+## 31. 边界与限制
+
+- 区间必须非空且 `begin < end`（字节序）；半开语义：begin 包含、end 不包含。
+  键可含 NUL/0xFF 等任意字节，区间比较始终用原始字节序。
+- 每批更正至少一条变更，且所有变更键必须落在凭据区间内；同键多条以最后
+  一条为准（与 `ImportBatch` 的规范化一致）。幂等重送按“键集合 + 每键最终
+  操作/值”比较，与条目顺序无关。
+- 修订版本是每键一条 KV。对极大区间的高频对账，提交时需扫描区间内现有 `V`
+  键（普通有序迭代，范围即区间）；这是用一次范围扫描换取无需中心锁计数器
+  的可线性化判定，适合“读多写少、按区间核对”的目录对账负载。
+- 与既有契约一致：业务写必须走 `Registry`/`SyncRegistry`/对账 API。绕过本库
+  直接写底层 `U` 不会推进 `V`，也就不会被对账机制观测到。
+- token 含校验和但不是访问控制凭证：任何能打开该库并持有 token 的一方都可
+  提交；调用方需像保管其他写凭证一样保管 token 文件。
+
+
+
