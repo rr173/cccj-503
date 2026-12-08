@@ -197,12 +197,16 @@ class SyncRegistry {
   // ---- 业务提交（全部自动写入同步提交日志） ----
   // 语义与 Registry 同名方法完全一致；区别仅在于这些提交会在同一原子批
   // 内追加一条 C 提交记录，可供订阅增量交付。
-  leveldb::Status Put(const std::string& key, const std::string& value);
-  leveldb::Status Erase(const std::string& key);
+  leveldb::Status Put(const std::string& key, const std::string& value,
+                      UniqueConflict* conflict = nullptr);
+  leveldb::Status Erase(const std::string& key,
+                        UniqueConflict* conflict = nullptr);
   leveldb::Status ImportBatch(const std::string& batch_id,
-                               const std::vector<Change>& changes);
+                               const std::vector<Change>& changes,
+                               UniqueConflict* conflict = nullptr);
   leveldb::Status RollbackBatch(const std::string& batch_id,
-                                RollbackResult* result);
+                                RollbackResult* result,
+                                UniqueConflict* conflict = nullptr);
 
   // ---- 订阅管理 ----
 

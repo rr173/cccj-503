@@ -263,6 +263,20 @@ void MaybeCrashAfterRollbackCommit(const std::string& batch_id) {
   }
 }
 
+// 测试专用：普通 Put 事务（含唯一索引 R 变更与同步日志钩子）已提交、
+// 但应答尚未返回时杀死进程。用于验证“应答丢失但状态/反查是同一完整结果”。
+void MaybeCrashAfterPutCommit(const std::string& key) {
+  const char* flag = std::getenv("DIRREG_CRASH_AFTER_PUT_COMMIT");
+  if (flag != nullptr && flag[0] == '1') {
+    std::fprintf(stderr,
+                 "[dirreg][crash-inject] Put key '%s' committed; exiting "
+                 "before response\n",
+                 key.c_str());
+    std::fflush(stderr);
+    _exit(137);
+  }
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -316,7 +330,8 @@ leveldb::Status Registry::Open(const std::string& db_path,
   return leveldb::Status::OK();
 }
 
-Registry::~Registry() = default;
+// 析构函数定义在 dirreg_unique_index.cc：需要 join 可能仍在运行的
+// 唯一索引后台建立线程（db_ 成员仍存活）。
 
 std::string Registry::UserKey(const std::string& key) {
   std::string out;
@@ -407,27 +422,46 @@ leveldb::Status Registry::ListKeys(std::vector<std::string>* keys,
 }
 
 leveldb::Status Registry::Put(const std::string& key,
-                              const std::string& value) {
+                              const std::string& value,
+                              UniqueConflict* conflict) {
   // 与导入/撤回共用同一把写锁：归属转移与数据写入在同一原子批中。
   std::lock_guard<std::mutex> lock(write_mu_);
   leveldb::WriteBatch batch;
   batch.Put(UserKey(key), value);
   batch.Put(OwnerKey(key), NormalOwnerValue());
+
+  std::vector<IndexMutation> index_changes;
+  index_changes.push_back(IndexMutation{key, true, value});
+  leveldb::Status is =
+      ApplyUniqueIndex(&batch, index_changes, conflict);
+  if (!is.ok()) return is;
+
   JournalCommit commit;
   commit.kind = JournalCommit::kNormal;
   commit.changes.push_back(JournalChange{key, Change::kPut, value});
   leveldb::Status js = AttachJournal(&batch, commit);
   if (!js.ok()) return js;
-  return db_->Write(MakeWriteOptions(), &batch);
+  leveldb::Status ws = db_->Write(MakeWriteOptions(), &batch);
+  if (!ws.ok()) return ws;
+  MaybeCrashAfterPutCommit(key);
+  return leveldb::Status::OK();
 }
 
-leveldb::Status Registry::Erase(const std::string& key) {
+leveldb::Status Registry::Erase(const std::string& key,
+                                UniqueConflict* conflict) {
   std::lock_guard<std::mutex> lock(write_mu_);
   leveldb::WriteBatch batch;
   batch.Delete(UserKey(key));
   // 删除本身也是一次已确认写入：把归属转移给普通写入，
   // 这样目标批次之后的撤回会正确保留“已被删除”的后来状态。
   batch.Put(OwnerKey(key), NormalOwnerValue());
+
+  std::vector<IndexMutation> index_changes;
+  index_changes.push_back(IndexMutation{key, false, std::string()});
+  leveldb::Status is =
+      ApplyUniqueIndex(&batch, index_changes, conflict);
+  if (!is.ok()) return is;
+
   JournalCommit commit;
   commit.kind = JournalCommit::kNormal;
   commit.changes.push_back(JournalChange{key, Change::kDelete, std::string()});
@@ -439,7 +473,8 @@ leveldb::Status Registry::Erase(const std::string& key) {
 // ---- 批次导入 ---------------------------------------------------------------
 
 leveldb::Status Registry::ImportBatch(const std::string& batch_id,
-                                      const std::vector<Change>& changes) {
+                                      const std::vector<Change>& changes,
+                                      UniqueConflict* conflict) {
   if (batch_id.empty()) {
     return leveldb::Status::InvalidArgument("dirreg: batch_id must not be empty");
   }
@@ -532,6 +567,23 @@ leveldb::Status Registry::ImportBatch(const std::string& batch_id,
     }
     write_batch.Put(OwnerKey(e.key), batch_owner);
   }
+
+  // 唯一索引：按整个批次结束后的最终键值统一校验并追加 R 变更。
+  // 交换两个键的值属于合法的“最终无重复”；任何重复归属都会在这里拒绝，
+  // 此时下面的批次记录与整个 WriteBatch 都不会提交。
+  std::vector<IndexMutation> index_changes;
+  index_changes.reserve(record.entries.size());
+  for (const UndoEntry& e : record.entries) {
+    if (e.final_op == Change::kPut) {
+      index_changes.push_back(IndexMutation{e.key, true, e.new_value});
+    } else {
+      index_changes.push_back(IndexMutation{e.key, false, std::string()});
+    }
+  }
+  leveldb::Status is =
+      ApplyUniqueIndex(&write_batch, index_changes, conflict);
+  if (!is.ok()) return is;
+
   write_batch.Put(BatchKey(batch_id), encoded);
 
   // 同步提交记录追加进同一批：导入涉及的全部键变更只产生一条同步记录。
@@ -567,7 +619,8 @@ leveldb::Status Registry::GetBatchInfo(const std::string& batch_id,
 // ---- 批次撤回（核心） --------------------------------------------------------
 
 leveldb::Status Registry::RollbackBatch(const std::string& batch_id,
-                                        RollbackResult* result) {
+                                        RollbackResult* result,
+                                        UniqueConflict* conflict) {
   if (batch_id.empty()) {
     return leveldb::Status::InvalidArgument("dirreg: batch_id must not be empty");
   }
@@ -649,6 +702,22 @@ leveldb::Status Registry::RollbackBatch(const std::string& batch_id,
       outcome.preserved.push_back(e.key);
     }
   }
+
+  // 撤回的索引冲突判断同样以整笔事务结束后的归属为准：只有本次真正恢复的
+  // 键进入 mutations；preserved 键完全不变。若恢复值会与其他键形成重复，
+  // 整笔撤回（含批次 done 标记）都不提交，修正冲突数据后可重试。
+  std::vector<IndexMutation> index_changes;
+  index_changes.reserve(rollback_commit.changes.size());
+  for (const JournalChange& c : rollback_commit.changes) {
+    if (c.op == Change::kPut) {
+      index_changes.push_back(IndexMutation{c.key, true, c.value});
+    } else {
+      index_changes.push_back(IndexMutation{c.key, false, std::string()});
+    }
+  }
+  leveldb::Status is =
+      ApplyUniqueIndex(&rollback_batch, index_changes, conflict);
+  if (!is.ok()) return is;
 
   // 4) 把撤回结果写回批次记录，并与全部恢复/保留决策放在同一个原子批中。
   record.rollback.done = true;

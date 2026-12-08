@@ -32,9 +32,14 @@
 #define DIRREG_DIR_REGISTRY_H_
 
 #include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "leveldb/options.h"
@@ -132,6 +137,72 @@ struct BatchInfo {
   RollbackResult rollback;              // rolled_back == true 时的原始撤回结果
 };
 
+// ---- 唯一值反查索引（value -> 唯一 business key；按原始字节比较） ----
+
+// 一对具有相同完整值的不同业务键。value 为原始字节，可能含 NUL/0xFF。
+struct UniqueConflict {
+  std::string value;
+  std::string key_a;
+  std::string key_b;
+};
+
+enum class UniqueIndexPhase : std::uint8_t {
+  kDisabled = 0,  // 库上从未成功建立索引，或尚未发起建立
+  kBuilding = 1,  // 已有持久化建立作业（可能在本进程后台线程或其他进程中）
+  kReady = 2,     // 索引已在某个原子提交时点生效，可反查并强制唯一性
+  kFailed = 3     // 最近一次建立在生效点发现冲突；库仍可读写，可重新发起
+};
+
+// 索引建立作业/当前索引的持久状态与可读进度。
+struct UniqueIndexStatus {
+  UniqueIndexPhase phase = UniqueIndexPhase::kDisabled;
+  std::string build_id;  // 建立作业的稳定标识；崩溃重开后凭它继续
+
+  // 本进程后台构建已扫描的业务键数（仅进度提示；持久状态不依赖它）。
+  std::uint64_t scanned_keys = 0;
+  // 生效点扫描到的业务键总数（ready/failed 时可能有效）。
+  std::uint64_t key_count = 0;
+
+  // phase == kFailed 时发现的冲突；至少包含一对冲突键。
+  std::vector<UniqueConflict> conflicts;
+  std::string message;
+
+  bool disabled() const { return phase == UniqueIndexPhase::kDisabled; }
+  bool building() const { return phase == UniqueIndexPhase::kBuilding; }
+  bool ready() const { return phase == UniqueIndexPhase::kReady; }
+  bool failed() const { return phase == UniqueIndexPhase::kFailed; }
+  bool available() const { return phase == UniqueIndexPhase::kReady; }
+};
+
+// 建立索引的可调参数。默认值适合生产；小 batch / 延时主要用于可重复的
+// 并发与崩溃测试，使“长建立期间并发写入”的交错稳定出现。
+struct UniqueBuildOptions {
+  // 预扫描阶段每多少个 U 键提交一次影子 R 记录。
+  std::uint64_t scan_batch_keys = 4096;
+  // 每个预扫描批次后暂停的微秒数（0 表示不暂停）。
+  std::uint32_t chunk_delay_us = 0;
+  // 预扫描是否先写一批不对外可见的 R 草稿；最终生效事务会权威重建/对账。
+  bool prime_partial_index = true;
+};
+
+// 一次建立/恢复作业的最终结果。
+struct UniqueBuildResult {
+  std::string build_id;
+  UniqueIndexPhase phase = UniqueIndexPhase::kDisabled;
+  std::uint64_t key_count = 0;
+  std::uint64_t scanned_keys = 0;
+  std::vector<UniqueConflict> conflicts;
+};
+
+// 反查的结构化结果。即使底层 Status 为 OK，也可用 index_available=false
+// 明确区分“该快照视图没有索引”与“索引中有索引但没有这个值”。
+struct UniqueLookupOutcome {
+  bool index_available = false;
+  bool found = false;
+  std::string key;
+  leveldb::Status status;
+};
+
 // 一致性读快照。由 Registry::NewSnapshot 创建；析构时释放。
 // 可传给 Registry::Get / Exists / ListKeys，使读取固定在快照时刻。
 class ReadSnapshot {
@@ -188,11 +259,16 @@ class Registry {
   leveldb::Status Exists(const std::string& key, bool* exists,
                          const ReadSnapshot* snapshot = nullptr) const;
 
-  // 普通写入：新增或覆盖。
-  leveldb::Status Put(const std::string& key, const std::string& value);
+  // 普通写入：新增或覆盖。索引已生效时，若操作结束后同一完整值会被
+  // 另一个不同键持有，则返回 InvalidArgument；*conflict（若非空）填入
+  // 至少一对冲突键，且整笔写入不生效。
+  leveldb::Status Put(const std::string& key, const std::string& value,
+                      UniqueConflict* conflict = nullptr);
 
   // 普通删除（键不存在也视为一次已确认的删除写入，会转移归属）。
-  leveldb::Status Erase(const std::string& key);
+  // 删除会在同一原子批中更新反查索引；不会产生重复归属。
+  leveldb::Status Erase(const std::string& key,
+                        UniqueConflict* conflict = nullptr);
 
   // 列出全部业务键（内部 U 命名空间），顺序为 LevelDB 键序。
   // snapshot 非空时基于快照枚举。
@@ -205,8 +281,14 @@ class Registry {
   // InvalidArgument，消息含 "already imported"）。
   // changes 中同一键出现多次时以最后一条变更为准，撤销信息记录该键在批次前的
   // 真实状态（值/是否存在/此前归属）。
+  //
+  // 唯一索引已生效时，按整个批次结束后的值归属统一判断：批次内部交换两个
+  // 键的值可以成功；任何会使两个不同键持有同一完整值的批次都在提交前被拒绝，
+  // 业务数据、归属、批次记录、反查索引与订阅日志均不写入。conflict 可选地
+  // 接收第一对冲突键。
   leveldb::Status ImportBatch(const std::string& batch_id,
-                              const std::vector<Change>& changes);
+                              const std::vector<Change>& changes,
+                              UniqueConflict* conflict = nullptr);
 
   // 查询批次元数据与（若已撤回）原始撤回结果。
   leveldb::Status GetBatchInfo(const std::string& batch_id,
@@ -221,7 +303,68 @@ class Registry {
   //   * 否则执行归属判定并在单个原子 WriteBatch 中完成全部恢复/保留决策的
   //     落盘以及撤回结果记录。
   leveldb::Status RollbackBatch(const std::string& batch_id,
-                                RollbackResult* result);
+                                RollbackResult* result,
+                                UniqueConflict* conflict = nullptr);
+
+  // ---- 唯一值反查索引（在线建立 / 状态 / 快照视图） ----
+
+  // 持久化一个建立作业并返回其稳定 build_id，但不在调用线程中执行扫描。
+  //   * 当前无索引或最近建立失败：生成（或使用 requested_build_id）新作业，
+  //     状态落为 building；
+  //   * 当前已有 building 作业：空 requested 时返回原 build_id；指定相同 ID
+  //     时幂等返回；指定不同 ID 返回 InvalidArgument；
+  //   * 当前索引已 ready：幂等返回当前 ready 索引的 build_id，不重建。
+  // 崩溃后重开的进程可用返回/记录中的 build_id 调 BuildUniqueIndex 继续。
+  leveldb::Status BeginUniqueIndex(
+      std::string* build_id,
+      const std::string& requested_build_id = std::string());
+
+  // 发起建立：BeginUniqueIndex 后在本 Registry 的后台线程中执行完整建立。
+  // 立即返回 build_id；用 GetUniqueIndexStatus / WaitForUniqueIndex 观察。
+  // 同一 Registry 同时只有一个后台建立；重复调用同一作业是幂等的。
+  leveldb::Status StartUniqueIndex(
+      std::string* build_id = nullptr,
+      const UniqueBuildOptions& options = UniqueBuildOptions());
+
+  // 同步执行或恢复一个未完成（或失败后重试）的建立作业。成功时索引在一个
+  // 原子提交点生效；发现同值异键时返回 InvalidArgument 并在 *result 中
+  // 给出冲突对，状态持久为 failed。重开后凭原 build_id 调用本方法即可继续。
+  leveldb::Status BuildUniqueIndex(
+      const std::string& build_id,
+      UniqueBuildResult* result = nullptr,
+      const UniqueBuildOptions& options = UniqueBuildOptions());
+
+  // 便捷接口：发起后台建立并等待其到达 ready/failed。返回值为建立结果状态；
+  // 若因冲突失败，Status 为 InvalidArgument，*result 仍包含冲突键。
+  leveldb::Status EnableUniqueIndex(
+      UniqueBuildResult* result = nullptr,
+      std::string* build_id = nullptr,
+      const UniqueBuildOptions& options = UniqueBuildOptions());
+
+  // 读取持久索引状态（线程安全；不要求当前没有写入）。后台线程的实时扫描
+  // 进度会合并进 scanned_keys。
+  leveldb::Status GetUniqueIndexStatus(UniqueIndexStatus* status) const;
+
+  // 等待本进程后台建立结束。timeout_ms 为最大等待时间；UINT64_MAX 表示
+  // 一直等待。返回 true 表示后台作业已结束（可用 GetStatus/Enable 结果查详情）。
+  bool WaitForUniqueIndex(
+      std::uint64_t timeout_ms = std::numeric_limits<std::uint64_t>::max());
+
+  // 按完整原始值反查唯一业务键。
+  //   * 当前/快照视图索引 ready 且值存在 -> OK，*key 为唯一键；
+  //   * 索引 ready 但该值在视图中不存在 -> Status::NotFound；
+  //   * 索引尚未生效、建立中/失败，或 snapshot 取自索引生效前 ->
+  //     Status::InvalidArgument，消息以 "dirreg: unique reverse index is not
+  //     available" 开头（可用 LookupUniqueKey 得到结构化 index_available）。
+  // snapshot 非空时，正查与反查都固定在该 LevelDB 快照时点。
+  leveldb::Status ReverseLookup(const std::string& value, std::string* key,
+                                 const ReadSnapshot* snapshot = nullptr) const;
+
+  // 结构化反查：不把“视图无索引”当作普通 NotFound。存储错误填入 outcome.status
+  // 并返回该 Status；其余情况返回 OK，由 index_available/found 表达结果。
+  UniqueLookupOutcome LookupUniqueKey(
+      const std::string& value,
+      const ReadSnapshot* snapshot = nullptr) const;
 
   // 创建当前时刻的一致性快照。
   leveldb::Status NewSnapshot(std::unique_ptr<ReadSnapshot>* snapshot) const;
@@ -262,6 +405,28 @@ class Registry {
   leveldb::ReadOptions MakeReadOptions(const ReadSnapshot* snapshot) const;
   leveldb::WriteOptions MakeWriteOptions() const;
 
+  // 一次业务事务对 U 命名空间中单个键的“操作结束后最终状态”。
+  struct IndexMutation {
+    std::string key;
+    bool put = true;             // false 表示该键在事务结束时不存在
+    std::string value;           // put == true 时的完整原始值
+  };
+
+  // 索引 ready 时，在 *batch 中追加反查键的删除/写入，并按整笔事务的最终
+  // 归属做冲突判定。必须持有 write_mu_ 调用；校验失败时不修改数据库，
+  // 但 *batch 可能已被追加部分 R 操作——调用方直接丢弃该 batch 即可。
+  leveldb::Status ApplyUniqueIndex(
+      leveldb::WriteBatch* batch,
+      const std::vector<IndexMutation>& mutations,
+      UniqueConflict* conflict);
+
+  // 建立作业的实际状态机（同步执行；BuildUniqueIndex 与后台线程共用）。
+  leveldb::Status RunUniqueBuild(const std::string& build_id,
+                                 UniqueBuildResult* result,
+                                 const UniqueBuildOptions& options);
+  void RunUniqueIndexWorker(const std::string& build_id,
+                            UniqueBuildOptions options);
+
   std::unique_ptr<leveldb::DB> db_;
   std::string path_;
   Options options_;
@@ -272,6 +437,23 @@ class Registry {
   // 可选的同步提交日志钩子（dirreg_sync 安装）；为空时写路径行为与
   // 早期版本完全一致。
   std::shared_ptr<CommitJournal> commit_journal_;
+
+  // ---- 唯一索引后台建立线程的进程内状态 ----
+  // build_run_mu_ 串行化同一 Registry 内的建立状态机（后台线程与同步恢复）。
+  std::mutex unique_build_run_mu_;
+
+  // index_worker_mu_/cv_ 保护后台线程句柄与最近一次完成结果。
+  mutable std::mutex index_worker_mu_;
+  std::condition_variable index_worker_cv_;
+  std::thread index_worker_;
+  bool index_worker_done_ = true;
+  std::string index_worker_id_;
+  leveldb::Status index_worker_status_;
+  UniqueBuildResult index_worker_result_;
+
+  // 仅用于 GetUniqueIndexStatus 的实时进度；持久权威状态在 I 键中。
+  std::atomic<std::uint64_t> index_scanned_{0};
+  std::atomic<std::uint64_t> index_key_count_{0};
 };
 
 }  // namespace dirreg

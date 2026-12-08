@@ -9,7 +9,9 @@
 - 批次导入 / 归属标记 / 幂等撤回：`dir_registry.h` / `dir_registry.cc`
   （详见本文第 1–9 节）；
 - 订阅同步：`dirreg_sync.h` / `dirreg_sync.cc`（详见本文第 10–16 节）；
-- 两套 C++ 测试与两个 Python 崩溃 E2E，均由 `make check` 一键运行。
+- 唯一完整值反查索引：公共 API 在 `dir_registry.h`，实现在
+  `dirreg_unique_index.cc`（详见本文第三部分第 17–23 节）；
+- 三套 C++ 测试与三个 Python 崩溃/恢复 E2E，均由 `make check` 一键运行。
 
 ## 1. 需求与实现的对应关系
 
@@ -93,10 +95,12 @@ make -C /workspace/dirreg
 产物：
 
 - `dir_registry.o` + `dir_registry.h`：可嵌入的目录登记库（链接 `../out-static/libleveldb.a -pthread`）；
+- `dirreg_unique_index.o`：唯一值反查索引实现（API 声明在 `dir_registry.h`）；
 - `dirreg_sync.o` + `dirreg_sync.h`：订阅同步层（依赖 `dir_registry` 的提交日志钩子）；
 - `dir_registry_test`：27k+ 断言的集成/并发/崩溃单元测试（11 组用例）；
+- `dirreg_unique_index_test`：9,971 checks 的唯一索引/并发/恢复/订阅联动测试（U1–U10）；
 - `dirreg_sync_test`：81 万+ 断言的订阅同步测试（9 组用例，含 64 MiB 预算）；
-- `dirreg_cli`：目录登记/撤回命令行工具；
+- `dirreg_cli`：目录登记/撤回/唯一索引命令行工具；
 - `dirreg_sync_cli`：订阅/分页/确认/结束/回收/复制校验命令行工具；
 - `dirreg_crash_helper`：崩溃恢复测试专用辅助程序。
 
@@ -111,10 +115,12 @@ make -C /workspace/dirreg check             # 上述全部 + 原有两套测试
 ## 5. 运行全部验证
 
 ```bash
-make -C /workspace/dirreg check        # C++ 测试 + Python 崩溃端到端
+make -C /workspace/dirreg check        # 三套 C++ 测试 + 三个 Python 崩溃/恢复 E2E
 # 或分开运行：
-make -C /workspace/dirreg test         # ./dir_registry_test（连跑稳定性可重复执行）
-make -C /workspace/dirreg crash-test   # python3 -I tests/crash_recovery.py
+make -C /workspace/dirreg test               # 原有登记/撤回 C++ 套件
+make -C /workspace/dirreg unique-index-test  # 唯一反查索引 C++ 套件（U1–U10）
+make -C /workspace/dirreg unique-crash-test  # 唯一索引 Python 跨进程/崩溃/WAL E2E
+make -C /workspace/dirreg crash-test         # 原有 Python 崩溃 E2E
 ```
 
 最近一次实测结果：
@@ -249,18 +255,21 @@ $C <db> compact
 
 ```
 dirreg/
-├── dir_registry.h          # 目录登记公共 API + 提交日志钩子接口 CommitJournal
+├── dir_registry.h          # 目录登记公共 API + 唯一索引类型/API + 提交日志钩子接口 CommitJournal
 ├── dir_registry.cc         # 命名空间/编解码/事务/幂等撤回/崩溃注入/钩子挂载
+├── dirreg_unique_index.cc  # 唯一反查索引状态机、建立/恢复、快照视图与写事务冲突维护
 ├── dirreg_sync.h           # 订阅同步公共 API（SyncRegistry/Subscription/SyncReplicator）
 ├── dirreg_sync.cc          # 提交日志、订阅状态、全量物化页、Ack 协议、回收压实
 ├── dir_registry_test.cc    # 27k+ 断言集成测试（自带 main）
+├── dirreg_unique_index_test.cc  # 9,971 checks 唯一索引 U1–U10（自带 main）
 ├── dirreg_sync_test.cc     # 81 万+ 断言同步测试（含 64 MiB 预算，自带 main）
-├── dirreg_cli.cc           # 目录登记/撤回命令行工具
+├── dirreg_cli.cc           # 目录登记/撤回/唯一索引命令行工具
 ├── dirreg_sync_cli.cc      # 订阅/分页/确认/结束/drive/gc/verify-replica CLI
 ├── dirreg_crash_helper.cc  # 崩溃恢复演练辅助
 ├── tests/
-│   ├── crash_recovery.py   # 批次撤回 SIGKILL / 提交后崩溃 / WAL 撕裂 E2E
-│   └── sync_recovery.py    # 订阅同步跨进程 / Ack 崩溃 / WAL 撕裂 / SIGKILL drive E2E
+│   ├── crash_recovery.py          # 批次撤回 SIGKILL / 提交后崩溃 / WAL 撕裂 E2E
+│   ├── unique_index_recovery.py   # 唯一索引冲突/崩溃/SIGKILL 续建/WAL E2E（76 checks）
+│   └── sync_recovery.py           # 订阅同步跨进程 / Ack 崩溃 / WAL 撕裂 / SIGKILL drive E2E
 ├── Makefile
 └── README.md
 ```
@@ -514,4 +523,315 @@ g++ -std=c++17 -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
   -pthread -o /tmp/ds_test
 ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 /tmp/ds_test
 ```
+
+---
+
+# 第三部分：唯一完整值反查索引（Unique Reverse Index）
+
+## 17. 需求 → 机制 → 验证对照
+
+本部分在既有 `Registry` 上增加“完整业务值 → 唯一业务键”的在线索引，
+解决两个调用方用不同键写入同一值后无法按值认领、以及索引生效后仍允许
+重复归属的问题。值始终按**原始字节**比较（NUL、`0xFF`、空串、前缀相似
+均不做归一化）。
+
+| 需求 | 实现机制 | 验证 |
+| --- | --- | --- |
+| 在已有数据的库上发起建立并查询状态 | `BeginUniqueIndex` 持久化 `I=building/<build_id>`；`StartUniqueIndex` 在后台线程执行；`GetUniqueIndexStatus` 返回 phase/build_id/进度/冲突；`BuildUniqueIndex` 同步执行或恢复；`EnableUniqueIndex` 一站式完成 | `U1/U6/U7/U9`、Python A/B/C |
+| 索引生效后按完整值查唯一键 | `R + <raw value>` -> `<key>`；`Registry::ReverseLookup` / `LookupUniqueKey`；LevelDB key 本身带长度，值中可含任意字节 | `U2`（NUL/0xFF/空串/前缀）、Python A/D |
+| 生效前读写不受影响，旧快照可读正查 | 建立预扫描只写 `R` 草稿且 `I` 仍为 building；反查先以同一快照读 `I`，非 ready 即返回 `index_available=false`/`InvalidArgument`；`U/O/B` 写路径在非 ready 时不做强制、不依赖 R | `U2` 建立前快照、`U6` 并发写、Python A |
+| 生效点存在同值异键时建立失败并报告至少一对键 | 生效事务在 `write_mu_` 内权威扫描 `U`，用 `value -> first key` 检测重复；冲突编码进 `I=failed`（最多持久化 64 对），`Enable/Build` 返回 `InvalidArgument`，`UniqueBuildResult.conflicts` 与 `index-status`/CLI `CONFLICT_B64` 给出键和值 | `U1`（二进制重复值、三键场景由扫描覆盖）、Python A |
+| 失败后库仍可写，修正后可重新发起/原 ID 重试 | failed 不阻止 `Put/Erase/Import/Rollback`；修正后可 `Begin` 新 ID，也可对原 `build_id` 再调 `BuildUniqueIndex`（状态机允许 failed 重试） | `U1/U7`、Python A/C |
+| 建立期间并发写入可在生效前成功返回 | 预扫描不持 `write_mu_`，可分块、可配置 pacing；业务写仍走原串行事务。生效阶段才短暂持写锁做权威扫描和原子切换；测试用 `--batch-keys=1 --delay-us=20000` 稳定制造交错，4 写线程+4 快照读+压实线程并发 | `U6`（9211+ checks 中并发部分）、Python C（SIGKILL 慢建立） |
+| 索引可用时完整反映生效时已提交数据 | 生效时持 `write_mu_` 扫描当前 `U`，在**同一个 LevelDB WriteBatch** 中删除过期 R、写入全部权威 R、写入 `I=ready`；原子批保证读者不会看到“ready 但 R 不全” | `U6` 生效后全量核对、`U10` 重开核对 |
+| 生效后普通写/删除/导入/首次撤回按整笔终态判冲突 | 四条写路径在构造业务批后调用 `ApplyUniqueIndex`；它收集本事务每个键的最终状态，先查批内重复，再查当前 R 中是否被事务外键持有；校验通过后把“旧 R 删除 + 终态 R 写入”追加进同一业务批 | `U3/U4/U5/U8` |
+| 批次可交换两个键的值；任何重复归属整笔不生效 | 冲突判断基于整笔 mutations 而非逐条即时 DB；当前 R 指向同事务受影响键时视为将被本批替换；所有旧 R 删除先于所有新 R 写入，正确处理交换、删除接管、批内去重 | `U4` swap/adopt/internal duplicate；Python A swap/dup |
+| 通过的操作对正查、反查与已有订阅同时生效 | R 变更与 `U/O/B`、同步层 `C/J` 钩子在同一个 `WriteBatch`；冲突在 `AttachJournal`/提交前返回，因此失败操作既无索引也无订阅记录 | `U8`（先建订阅、排空全量、失败写不增 head、交换批增量+Ack+反查） |
+| 多个旧快照、后台压实、登记写入交错 | 所有索引键与业务键同库；快照由 LevelDB 序列号固定；`CompactAll` 不删除 `I/R/U`；测试持有 4 个快照并运行压实线程 | `U2/U6/U10` |
+| WAL 尾部半笔/垃圾后重开一致 | 所有确认提交 `sync=true`；R 与业务变更同批；LevelDB 恢复丢弃不完整/损坏尾部；新增 WAL 尾部损坏测试和 Python D | `U10`、Python D；原 `TestWALTailTorn`/`crash_recovery.py C` 继续覆盖核心批 |
+| ready 索引重开直接可用 | `I=ready` 与 R 已持久；`Registry::Open` 不需要后台重建；`GetUniqueIndexStatus`/`ReverseLookup` 立即工作 | `U1/U6/U7/U10`、Python B/D |
+| 未结束建立凭原标识继续，重开查不到半成品 | `I=building/<id>` 是持久作业身份；后台线程仅为本进程加速；重开后 `BuildUniqueIndex(id)` 重跑状态机。R 草稿在 `I!=ready` 时不可查询；生效批原子切换 | `U7`、Python A/C |
+| 建立完成或索引后写入丢失应答，重开状态/结果对应同一完整结果 | 生效批提交后才有 ready；测试注入 `DIRREG_CRASH_AFTER_INDEX_COMMIT=1` 和 `DIRREG_CRASH_AFTER_PUT_COMMIT=1` 在提交后 `_exit(137)`；重开查询同一持久结果，重送建立幂等 | Python B（76 checks 全绿） |
+
+## 18. 新增存储布局
+
+在既有命名空间之外增加两个首字节命名空间：
+
+```
+'I'                       -> UniqueIndexStatus 编码
+                             （version + phase + build_id +
+                              scanned/key_count + conflict[] + message）
+'R' + <完整 value 原始字节> -> <business key 原始字节>
+```
+
+- `I` 是当前唯一索引状态/最近作业，phase 为 `disabled/building/ready/failed`。
+  它与全部 `R` 权威映射在建立生效事务中同批写入；因此快照读到 `ready` 时，
+  同一快照一定能读到完整 R。
+- `R` 的键直接以首字节 `R` 后接**未长度编码的原始值**。LevelDB key 是
+  带长度的字节串，所以值中的 NUL/`0xFF` 不会截断或产生歧义；不同长度、
+  前缀相似的值也是不同 key。
+- 建立预扫描可能分批写一些 `R` 草稿，但 `I` 仍为 `building`，公共反查
+  不会使用它们；生效事务会扫描现有 R，删除不再对应任何当前 U 值的键，
+  并覆盖写入全部权威映射。冲突失败时不切换 `I=ready`，草稿残留无害，
+  下次建立的生效事务会对账清理。
+- 索引是派生数据，但与业务数据同事务维护；不需要单独的索引 WAL 或服务。
+
+## 19. C++ API（`dir_registry.h`）
+
+```cpp
+namespace dirreg {
+
+struct UniqueConflict {
+  std::string value;   // 完整原始值
+  std::string key_a;
+  std::string key_b;
+};
+
+enum class UniqueIndexPhase : std::uint8_t {
+  kDisabled = 0, kBuilding = 1, kReady = 2, kFailed = 3
+};
+
+struct UniqueIndexStatus {
+  UniqueIndexPhase phase = UniqueIndexPhase::kDisabled;
+  std::string build_id;
+  std::uint64_t scanned_keys = 0;
+  std::uint64_t key_count = 0;
+  std::vector<UniqueConflict> conflicts;
+  std::string message;
+
+  bool disabled() const; bool building() const;
+  bool ready() const;   bool failed() const;
+};
+
+struct UniqueBuildOptions {
+  std::uint64_t scan_batch_keys = 4096;
+  std::uint32_t chunk_delay_us = 0;  // 测试/慢速演练
+  bool prime_partial_index = true;
+};
+
+struct UniqueBuildResult {
+  std::string build_id;
+  UniqueIndexPhase phase;
+  std::uint64_t key_count = 0;
+  std::uint64_t scanned_keys = 0;
+  std::vector<UniqueConflict> conflicts;
+};
+
+struct UniqueLookupOutcome {
+  bool index_available = false;  // 该快照/当前视图是否已有 ready 索引
+  bool found = false;
+  std::string key;
+  leveldb::Status status;
+};
+
+class Registry {
+ public:
+  // 持久化作业（不执行扫描）；可指定稳定 build_id，崩溃后凭它恢复。
+  leveldb::Status BeginUniqueIndex(
+      std::string* build_id,
+      const std::string& requested_build_id = std::string());
+
+  // Begin + 本进程后台线程执行；立即返回。
+  leveldb::Status StartUniqueIndex(
+      std::string* build_id = nullptr,
+      const UniqueBuildOptions& options = UniqueBuildOptions());
+
+  // 同步执行/恢复；failed 作业也可用同一 ID 重试。
+  leveldb::Status BuildUniqueIndex(
+      const std::string& build_id,
+      UniqueBuildResult* result = nullptr,
+      const UniqueBuildOptions& options = UniqueBuildOptions());
+
+  // 最常用：同步发起并完成；冲突时返回 InvalidArgument，result 含冲突对。
+  leveldb::Status EnableUniqueIndex(
+      UniqueBuildResult* result = nullptr,
+      std::string* build_id = nullptr,
+      const UniqueBuildOptions& options = UniqueBuildOptions());
+
+  leveldb::Status GetUniqueIndexStatus(UniqueIndexStatus* status) const;
+  bool WaitForUniqueIndex(
+      std::uint64_t timeout_ms = std::numeric_limits<std::uint64_t>::max());
+
+  // 便捷反查：视图无索引 -> InvalidArgument（消息以
+  // "dirreg: unique reverse index is not available" 开头）；
+  // ready 但值不存在 -> NotFound。
+  leveldb::Status ReverseLookup(
+      const std::string& value, std::string* key,
+      const ReadSnapshot* snapshot = nullptr) const;
+
+  // 结构化结果：index_available=false 表示该视图无索引，而不是值缺失。
+  UniqueLookupOutcome LookupUniqueKey(
+      const std::string& value,
+      const ReadSnapshot* snapshot = nullptr) const;
+
+  // 写方法新增可选冲突出参；旧调用源码/二进制兼容。
+  leveldb::Status Put(const std::string& key, const std::string& value,
+                       UniqueConflict* conflict = nullptr);
+  leveldb::Status Erase(const std::string& key,
+                        UniqueConflict* conflict = nullptr);
+  leveldb::Status ImportBatch(const std::string& batch_id,
+                              const std::vector<Change>& changes,
+                              UniqueConflict* conflict = nullptr);
+  leveldb::Status RollbackBatch(const std::string& batch_id,
+                                RollbackResult* result,
+                                UniqueConflict* conflict = nullptr);
+};
+
+}  // namespace dirreg
+```
+
+典型启用与认领：
+
+```cpp
+std::unique_ptr<dirreg::Registry> reg;
+CHECK_OK(dirreg::Registry::Open("/var/lib/dirreg", &reg));
+
+dirreg::UniqueBuildResult built;
+std::string build_id;
+leveldb::Status s = reg->EnableUniqueIndex(&built, &build_id);
+if (!s.ok()) {
+  // 例如 InvalidArgument：built.conflicts[0] 给出 value/key_a/key_b。
+  for (const auto& c : built.conflicts) {
+    fprintf(stderr, "conflict value=%zu bytes keys=%s,%s\n",
+            c.value.size(), c.key_a.c_str(), c.key_b.c_str());
+  }
+  // 修正同值异键后，可再次 Enable，或对 built.build_id 调 BuildUniqueIndex。
+  return;
+}
+
+std::string owner;
+CHECK_OK(reg->ReverseLookup(claim_value, &owner));  // claim_value 为原始字节
+// 此后 reg->Put(new_key, claim_value) 若 owner 是另一个键，会返回
+// InvalidArgument 并通过 UniqueConflict 返回冲突双方；整笔不生效。
+```
+
+快照视图：
+
+```cpp
+std::unique_ptr<dirreg::ReadSnapshot> old_snap;
+CHECK_OK(reg->NewSnapshot(&old_snap));  // 若在此之前建索引则按当时 I 状态判断
+
+std::string old_key;
+leveldb::Status rs = reg->ReverseLookup(value, &old_key, old_snap.get());
+if (rs.IsInvalidArgument() &&
+    rs.ToString().find("unique reverse index is not available") !=
+        std::string::npos) {
+  // 该快照取自索引生效前：可继续 reg->Get(key, &v, old_snap.get()) 正查，
+  // 但该视图没有反查索引。
+}
+```
+
+使用 `dirreg::SyncRegistry` 时，索引方法同样可通过
+`sync->registry()->EnableUniqueIndex(...)` 调用；经由 `SyncRegistry::Put`、
+`ImportBatch`、`RollbackBatch` 的写入会同时维护 R 与订阅 `C/J` 记录。
+`SyncRegistry` 的四个写方法也增加了可选 `UniqueConflict*` 出参。
+
+## 20. 冲突判定与原子性要点
+
+1. **建立生效是单点原子切换**：预扫描和草稿可以慢、可以崩溃、可以有并发写；
+   权威生效在 `write_mu_` 临界区内扫描当前 U，并把 R 对账、全部映射和
+   `I=ready` 放进一个 `sync=true` 的 `WriteBatch`。
+2. **生效后写事务按终态判定**：`ApplyUniqueIndex` 接收该操作对每个受影响
+   键的最终状态（导入已按批内最后一条去重；撤回只包含实际 restored 键）。
+   它先检测事务内重复，再读取当前 `R<value>`；若当前 owner 属于同一事务
+   的受影响键，则认为该旧归属会在本批中被删除/替换，因此交换值合法。
+3. **R 更新顺序**：校验通过后，先为所有事务前存在的受影响键追加
+   `Delete(R<old_value>)`，再为所有最终 Put 追加 `Put(R<new_value>, key)`。
+   这样“交换”“A 接管被删 B 的值”“同键重写”的批内顺序都不会留下错误终态。
+4. **失败不提交**：冲突检测发生在 `DB::Write` 之前；业务 U/O/B、R、
+   同步 `C/J` 都在同一个批中构造，冲突时直接丢弃本地批，因此没有任何
+   部分效果，也不会产生订阅增量。
+5. **崩溃一致性**：生效批与业务批都依赖 LevelDB WriteBatch 单序列号原子提交
+   和 sync WAL；WAL 尾部残缺由 LevelDB 日志读取器整体丢弃。`I` 状态使重开
+   后要么看到 ready 的完整索引，要么看到 building/failed 作业并可继续，
+   不会把半成品 R 当作可用索引。
+6. **进程模型不变**：仍只支持一个进程打开同一 LevelDB 目录；多线程通过
+   `Registry` 的写锁和 LevelDB 线程安全 API 工作。跨进程驱动请使用 CLI 或
+   在外层加服务。
+
+## 21. CLI 用法
+
+```bash
+C=./dirreg_cli
+
+# 一站式建立；冲突时 rc=1，stdout 有 INDEX_BUILD phase=failed 和
+# CONFLICT_B64 <value-base64> <key-a-base64> <key-b-base64>
+$C <db> index-enable
+$C <db> index-enable --batch-keys 1024 --delay-us 0
+
+# 跨进程/崩溃演练：先持久化作业（本命令不跑后台线程）
+$C <db> index-start build-20260101-1
+$C <db> index-status
+$C <db> index-build build-20260101-1
+# 可选慢速分块，便于 SIGKILL 演练：
+$C <db> index-build build-20260101-1 --batch-keys 1 --delay-us 5000
+
+# 反查（argv 不能传 NUL；二进制值用 index-lookupb64）
+$C <db> index-lookup 'claim-value'
+# LOOKUP_OK key_b64=<base64(key)>；值不存在输出 LOOKUP_MISSING，rc=0
+$C <db> index-lookupb64 $(printf 'a\x00b' | base64)
+```
+
+崩溃注入（仅测试/演练）：
+
+- `DIRREG_CRASH_AFTER_INDEX_COMMIT=1`：`index-build` 的生效事务提交后、
+  输出/应答前 `_exit(137)`；重开 `index-status` 应为 ready。
+- `DIRREG_CRASH_AFTER_PUT_COMMIT=1`：普通 `put` 的完整业务批（含 R）提交后
+  `_exit(137)`；重开反查必须找到该键。
+
+## 22. 测试与运行
+
+```bash
+make -C /workspace out-static/libleveldb.a
+make -C /workspace/dirreg all
+make -C /workspace/dirreg unique-index-test     # 新增 C++ 套件
+make -C /workspace/dirreg unique-crash-test      # Python 跨进程/崩溃/WAL E2E
+make -C /workspace/dirreg check                  # 全部 C++ + 三个 Python 套件
+```
+
+新增 `dirreg/dirreg_unique_index_test.cc` 自带 main，覆盖 U1–U10：
+
+- U1 冲突报告/失败后写入/原 ID 重试/重开；
+- U2 原始字节、空值、前缀、建立前快照无反查、两个时点快照；
+- U3 生效后 Put/Erase 冲突原子性；
+- U4 批次交换、删除接管、批内/既有冲突整批拒绝；
+- U5 首次撤回终态冲突、整笔不生效、修正后重试与幂等；
+- U6 24 键慢速建立窗口 + 4 写线程×120、4 快照读线程、压实线程、重开核对；
+- U7 重开后 building 凭原 ID 完成、failed 修复后同 ID 重试；
+- U8 与 `dirreg_sync` 订阅全量/增量/Ack/失败无记录联动；
+- U9 API 边界与幂等状态；
+- U10 ready 索引 + WAL 垃圾/残缺尾部重开一致性。
+
+`dirreg/tests/unique_index_recovery.py` 使用 `python3 -I` 运行，共 76 个
+检查：CLI 冲突与交换、索引提交后 `_exit(137)`、Put 提交后 `_exit(137)`、
+1000 键慢速建立中 SIGKILL 后原 ID 恢复、WAL 尾部损坏后索引核对。
+
+ASan/UBSan 示例：
+
+```bash
+g++ -std=c++17 -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
+  -I/workspace/dirreg -I/workspace -I/workspace/include \
+  -c /workspace/dirreg/dirreg_unique_index.cc -o /tmp/uidx.o
+g++ -std=c++17 -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
+  -I/workspace/dirreg -I/workspace -I/workspace/include \
+  /workspace/dirreg/dirreg_unique_index_test.cc \
+  /workspace/dirreg/dirreg_sync.o /workspace/dirreg/dir_registry.o \
+  /tmp/uidx.o /workspace/out-static/libleveldb.a -pthread \
+  -o /tmp/uidx_test
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 /tmp/uidx_test
+```
+
+## 23. 边界与限制（新增部分）
+
+- 唯一约束只在索引 `ready` 后由本库写 API 强制；建立失败/建立中不拒绝
+  业务写入，这是需求明确要求的过渡语义。建立生效点会检查当时全部数据，
+  若有冲突则不切换 ready。
+- 若调用方绕过 `Registry`/`SyncRegistry` 直接 `raw_db()->Write` 修改 `U`，
+  R 不会同步维护；这与既有“业务写走 Registry”的契约一致。
+- 目前提供一个当前索引世代；ready 后不支持原地关闭/重建第二个索引。
+  失败作业可用原 ID 重试；如需在数据修复后全新建立，可使用新的 build_id
+  （失败态会被新作业覆盖；ready 态下 `Begin/Start/Enable` 幂等返回当前索引）。
+- 反查值是完整 key 精确匹配；不提供前缀反查或值的二次索引。需要前缀扫描
+  时可继续使用正查 `ListKeys`/快照迭代 `U`。
+
 

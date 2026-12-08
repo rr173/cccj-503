@@ -592,22 +592,26 @@ leveldb::Status SyncRegistry::Open(const std::string& db_path,
 // ---- 业务提交委托（钩子已在 Registry 写路径内追加 C/J 键） ----
 
 leveldb::Status SyncRegistry::Put(const std::string& key,
-                                  const std::string& value) {
-  return reg_->Put(key, value);
+                                  const std::string& value,
+                                  UniqueConflict* conflict) {
+  return reg_->Put(key, value, conflict);
 }
 
-leveldb::Status SyncRegistry::Erase(const std::string& key) {
-  return reg_->Erase(key);
+leveldb::Status SyncRegistry::Erase(const std::string& key,
+                                    UniqueConflict* conflict) {
+  return reg_->Erase(key, conflict);
 }
 
 leveldb::Status SyncRegistry::ImportBatch(
-    const std::string& batch_id, const std::vector<Change>& changes) {
-  return reg_->ImportBatch(batch_id, changes);
+    const std::string& batch_id, const std::vector<Change>& changes,
+    UniqueConflict* conflict) {
+  return reg_->ImportBatch(batch_id, changes, conflict);
 }
 
 leveldb::Status SyncRegistry::RollbackBatch(
-    const std::string& batch_id, RollbackResult* result) {
-  return reg_->RollbackBatch(batch_id, result);
+    const std::string& batch_id, RollbackResult* result,
+    UniqueConflict* conflict) {
+  return reg_->RollbackBatch(batch_id, result, conflict);
 }
 
 leveldb::Status SyncRegistry::JournalHead(uint64_t* head) const {

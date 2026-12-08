@@ -14,8 +14,24 @@
 //       输出：ROLLBACK_OK batch=.. restored=n preserved=m
 //             RESTORED\t<key> / PRESERVED\t<key>
 //   dirreg_cli <db-path> compact
+//
+// 唯一反查索引：
+//   dirreg_cli <db-path> index-enable [--delay-us N] [--batch-keys N]
+//       同步建立并等待生效；冲突时输出 INDEX_BUILD phase=failed 与
+//       CONFLICT_B64 行，退出码 1。
+//   dirreg_cli <db-path> index-start  [build-id]
+//       仅持久化 building 作业并打印 INDEX_STARTED build=...（跨进程恢复用）
+//   dirreg_cli <db-path> index-build  <build-id> [--delay-us N] [--batch-keys N]
+//       同步执行/恢复指定作业；环境变量 DIRREG_CRASH_AFTER_INDEX_COMMIT=1
+//       可在生效事务提交后、应答前 _exit(137)。
+//   dirreg_cli <db-path> index-status
+//   dirreg_cli <db-path> index-lookup    <value>
+//   dirreg_cli <db-path> index-lookupb64 <value-base64>
+//       成功输出 LOOKUP_OK key_b64=...；值不存在输出 LOOKUP_MISSING（rc=0）。
 
 #include <cstdio>
+#include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -32,6 +48,142 @@ namespace {
 int Fail(const leveldb::Status& s) {
   std::fprintf(stderr, "ERROR: %s\n", s.ToString().c_str());
   return 1;
+}
+
+// ---- 标准 base64（仅用于二进制安全的 CLI 输出/参数） ----
+std::string B64Encode(const std::string& in) {
+  static const char tbl[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve(((in.size() + 2) / 3) * 4);
+  std::size_t i = 0;
+  while (i + 3 <= in.size()) {
+    const unsigned char a = static_cast<unsigned char>(in[i++]);
+    const unsigned char b = static_cast<unsigned char>(in[i++]);
+    const unsigned char c = static_cast<unsigned char>(in[i++]);
+    const std::uint32_t n =
+        (static_cast<std::uint32_t>(a) << 16) |
+        (static_cast<std::uint32_t>(b) << 8) | c;
+    out.push_back(tbl[(n >> 18) & 63]);
+    out.push_back(tbl[(n >> 12) & 63]);
+    out.push_back(tbl[(n >> 6) & 63]);
+    out.push_back(tbl[n & 63]);
+  }
+  const std::size_t rem = in.size() - i;
+  if (rem == 1) {
+    const unsigned char a = static_cast<unsigned char>(in[i]);
+    const std::uint32_t n = static_cast<std::uint32_t>(a) << 16;
+    out.push_back(tbl[(n >> 18) & 63]);
+    out.push_back(tbl[(n >> 12) & 63]);
+    out.push_back('=');
+    out.push_back('=');
+  } else if (rem == 2) {
+    const unsigned char a = static_cast<unsigned char>(in[i]);
+    const unsigned char b = static_cast<unsigned char>(in[i + 1]);
+    const std::uint32_t n =
+        (static_cast<std::uint32_t>(a) << 16) |
+        (static_cast<std::uint32_t>(b) << 8);
+    out.push_back(tbl[(n >> 18) & 63]);
+    out.push_back(tbl[(n >> 12) & 63]);
+    out.push_back(tbl[(n >> 6) & 63]);
+    out.push_back('=');
+  }
+  return out;
+}
+
+int B64Val(char c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+
+bool B64Decode(const std::string& in, std::string* out) {
+  int buf = 0, bits = 0;
+  for (char c : in) {
+    if (c == '=') break;
+    const int v = B64Val(c);
+    if (v < 0) return false;
+    buf = (buf << 6) | v;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out->push_back(static_cast<char>((buf >> bits) & 0xff));
+    }
+  }
+  return true;
+}
+
+const char* IndexPhaseName(dirreg::UniqueIndexPhase phase) {
+  switch (phase) {
+    case dirreg::UniqueIndexPhase::kDisabled: return "disabled";
+    case dirreg::UniqueIndexPhase::kBuilding: return "building";
+    case dirreg::UniqueIndexPhase::kReady: return "ready";
+    case dirreg::UniqueIndexPhase::kFailed: return "failed";
+  }
+  return "unknown";
+}
+
+void PrintIndexStatus(const dirreg::UniqueIndexStatus& st) {
+  std::printf("INDEX_STATUS phase=%s build=%s scanned=%llu keys=%llu "
+              "conflicts=%zu\n",
+              IndexPhaseName(st.phase), st.build_id.c_str(),
+              static_cast<unsigned long long>(st.scanned_keys),
+              static_cast<unsigned long long>(st.key_count),
+              st.conflicts.size());
+  for (const dirreg::UniqueConflict& c : st.conflicts) {
+    std::printf("CONFLICT_B64\t%s\t%s\t%s\n", B64Encode(c.value).c_str(),
+                B64Encode(c.key_a).c_str(), B64Encode(c.key_b).c_str());
+  }
+  std::fflush(stdout);
+}
+
+void PrintIndexResult(const dirreg::UniqueBuildResult& r) {
+  std::printf("INDEX_BUILD phase=%s build=%s keys=%llu conflicts=%zu\n",
+              IndexPhaseName(r.phase), r.build_id.c_str(),
+              static_cast<unsigned long long>(r.key_count),
+              r.conflicts.size());
+  for (const dirreg::UniqueConflict& c : r.conflicts) {
+    std::printf("CONFLICT_B64\t%s\t%s\t%s\n", B64Encode(c.value).c_str(),
+                B64Encode(c.key_a).c_str(), B64Encode(c.key_b).c_str());
+  }
+  std::fflush(stdout);
+}
+
+// 解析 index-build/index-enable 的可选性能/测试参数。
+dirreg::UniqueBuildOptions ParseIndexOptions(int argc, char** argv,
+                                             int start_index) {
+  dirreg::UniqueBuildOptions opts;
+  for (int i = start_index; i + 1 < argc; ++i) {
+    const std::string flag = argv[i];
+    if (flag == "--delay-us") {
+      opts.chunk_delay_us = static_cast<std::uint32_t>(
+          std::strtoul(argv[i + 1], nullptr, 10));
+      ++i;
+    } else if (flag == "--batch-keys") {
+      opts.scan_batch_keys = std::strtoull(argv[i + 1], nullptr, 10);
+      ++i;
+    }
+  }
+  return opts;
+}
+
+int PrintReverseLookup(Registry& reg, const std::string& value) {
+  std::string key;
+  leveldb::Status s = reg.ReverseLookup(value, &key);
+  if (s.ok()) {
+    std::printf("LOOKUP_OK key_b64=%s\n", B64Encode(key).c_str());
+    std::fflush(stdout);
+    return 0;
+  }
+  if (s.IsNotFound()) {
+    std::printf("LOOKUP_MISSING\n");
+    std::fflush(stdout);
+    return 0;
+  }
+  return Fail(s);
 }
 
 void PrintResult(const RollbackResult& r) {
@@ -86,7 +238,9 @@ bool LoadSpec(const std::string& path, std::vector<Change>* changes) {
 void Usage() {
   std::fprintf(stderr,
                "usage: dirreg_cli <db-path> "
-               "{put|get|exists|delete|list|import|info|rollback|compact} ...\n");
+               "{put|get|exists|delete|list|import|info|rollback|compact|"
+               "index-enable|index-start|index-build|index-status|"
+               "index-lookup|index-lookupb64} ...\n");
 }
 
 }  // namespace
@@ -206,6 +360,82 @@ int main(int argc, char** argv) {
     reg->CompactAll();
     std::printf("COMPACT_OK\n");
     return 0;
+  }
+
+  if (cmd == "index-enable") {
+    const dirreg::UniqueBuildOptions opts = ParseIndexOptions(argc, argv, 3);
+    dirreg::UniqueBuildResult result;
+    std::string build_id;
+    s = reg->EnableUniqueIndex(&result, &build_id, opts);
+    PrintIndexResult(result);
+    if (!s.ok()) return Fail(s);
+    std::printf("INDEX_ENABLED build=%s keys=%llu\n", build_id.c_str(),
+                static_cast<unsigned long long>(result.key_count));
+    return 0;
+  }
+
+  if (cmd == "index-start") {
+    if (argc != 3 && argc != 4) {
+      std::fprintf(stderr,
+                   "usage: dirreg_cli <db> index-start [build-id]\n");
+      return 2;
+    }
+    std::string build_id;
+    s = reg->BeginUniqueIndex(&build_id, argc == 4 ? argv[3] : "");
+    if (!s.ok()) return Fail(s);
+    std::printf("INDEX_STARTED build=%s\n", build_id.c_str());
+    return 0;
+  }
+
+  if (cmd == "index-build") {
+    if (argc < 4) {
+      std::fprintf(stderr,
+                   "usage: dirreg_cli <db> index-build <build-id> "
+                   "[--delay-us N] [--batch-keys N]\n");
+      return 2;
+    }
+    const dirreg::UniqueBuildOptions opts = ParseIndexOptions(argc, argv, 4);
+    dirreg::UniqueBuildResult result;
+    s = reg->BuildUniqueIndex(argv[3], &result, opts);
+    PrintIndexResult(result);
+    if (!s.ok()) return Fail(s);
+    std::printf("INDEX_READY build=%s keys=%llu\n", argv[3],
+                static_cast<unsigned long long>(result.key_count));
+    return 0;
+  }
+
+  if (cmd == "index-status") {
+    if (argc != 3) {
+      std::fprintf(stderr, "usage: dirreg_cli <db> index-status\n");
+      return 2;
+    }
+    dirreg::UniqueIndexStatus status;
+    s = reg->GetUniqueIndexStatus(&status);
+    if (!s.ok()) return Fail(s);
+    PrintIndexStatus(status);
+    return 0;
+  }
+
+  if (cmd == "index-lookup") {
+    if (argc != 4) {
+      std::fprintf(stderr, "usage: dirreg_cli <db> index-lookup <value>\n");
+      return 2;
+    }
+    return PrintReverseLookup(*reg, argv[3]);
+  }
+
+  if (cmd == "index-lookupb64") {
+    if (argc != 4) {
+      std::fprintf(stderr,
+                   "usage: dirreg_cli <db> index-lookupb64 <value-b64>\n");
+      return 2;
+    }
+    std::string value;
+    if (!B64Decode(argv[3], &value)) {
+      std::fprintf(stderr, "ERROR: bad base64 value\n");
+      return 2;
+    }
+    return PrintReverseLookup(*reg, value);
   }
 
   std::fprintf(stderr, "unknown command: %s\n", cmd.c_str());
